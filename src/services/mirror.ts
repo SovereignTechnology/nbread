@@ -138,7 +138,8 @@ export async function mirrorEvent(
   // (kind:pubkey:d_tag) with created_at >= this version's created_at deletes
   // it even when the version ARRIVES after the delete was mirrored —
   // otherwise an intermediate edit (created before the delete, delivered
-  // late by a relay) would resurrect a deleted post.
+  // late by a relay) would resurrect a deleted post. A stored kind 5 whose `e`
+  // tag names this exact id deletes it whatever the timestamps.
   const tombstoned =
     ev.kind === 30023 && (await coveredByDeleteHorizon(env, ev, dTag));
 
@@ -218,6 +219,9 @@ export async function mirrorEvent(
  * replaceable kind-5 slot means a later delete overwriting the stored marker
  * can no longer erase an earlier delete's horizon — so a late-arriving
  * intermediate edit cannot resurrect a serially-deleted post.
+ *
+ * Also true when the same pubkey e-tagged this exact event id in a delete
+ * (`e:<pubkey>:<id>` rows), regardless of timestamps.
  */
 async function coveredByDeleteHorizon(
   env: Env,
@@ -226,11 +230,13 @@ async function coveredByDeleteHorizon(
 ): Promise<boolean> {
   const addr = `${ev.kind}:${ev.pubkey}:${dTag}`;
   const row = await env.DB.prepare(
-    "SELECT deleted_at FROM delete_horizons WHERE address = ?",
+    `SELECT 1 FROM delete_horizons
+     WHERE (address = ? AND deleted_at >= ?) OR address = ?
+     LIMIT 1`,
   )
-    .bind(addr)
-    .first<{ deleted_at: number }>();
-  return row !== null && row.deleted_at >= ev.created_at;
+    .bind(addr, ev.created_at, `e:${ev.pubkey}:${ev.id}`)
+    .first();
+  return row !== null;
 }
 
 /**
@@ -280,6 +286,22 @@ async function applyDelete(
           `UPDATE events SET deleted = 1
            WHERE pubkey = ? AND kind != 5 AND id IN (${placeholders})`,
         ).bind(ev.pubkey, ...chunk),
+      );
+    }
+    // Remember e-tagged ids too, so a post that arrives after its delete stays
+    // hidden. The key holds the delete author's own pubkey: nobody can hide
+    // another author's post. Two parameters per row, D1 allows 100 per statement.
+    for (let i = 0; i < eIds.length; i += 49) {
+      const chunk = eIds.slice(i, i + 49);
+      const values = chunk.map(() => "(?, ?)").join(", ");
+      stmts.push(
+        env.DB.prepare(
+          `INSERT INTO delete_horizons (address, deleted_at) VALUES ${values}
+           ON CONFLICT(address) DO UPDATE SET
+             deleted_at = MAX(delete_horizons.deleted_at, excluded.deleted_at)`,
+        ).bind(
+          ...chunk.flatMap((id) => [`e:${ev.pubkey}:${id}`, ev.created_at]),
+        ),
       );
     }
     for (const a of addrs) {
