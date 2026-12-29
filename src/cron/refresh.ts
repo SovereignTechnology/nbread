@@ -12,8 +12,8 @@
  *   - far-future created_at values are skipped entirely (clock skew/forgery);
  *   - it never advances over an UNCLOSED relay window: NIP-01 `limit` keeps
  *     the newest matches, so a full page may have silently dropped older
- *     events — `until`-paging walks backward until a non-full page proves
- *     the window is complete.
+ *     events — `until`-paging walks each relay backward on its own until a
+ *     non-full page proves that relay's window is complete.
  */
 import { readBlogSettings, type User } from "../services/users";
 import { fetchEvents } from "../nostr/relay";
@@ -32,7 +32,7 @@ export const REFRESH_TIMEOUT_MS = 8_000;
 /** Relay filter limit — a few runs' worth of backlog per fetch. */
 const REFRESH_FETCH_LIMIT = 60;
 
-/** Max relay pages per user per run (backward `until`-paging on full pages). */
+/** Max pages per relay, per user per run (backward `until`-paging on full pages). */
 const REFRESH_MAX_PAGES = 3;
 
 /**
@@ -101,24 +101,23 @@ async function writeSince(
 }
 
 /**
- * Collect the user's backlog since the watermark. NIP-01 `limit` keeps the
- * NEWEST matches, so a full page may have dropped events OLDER than the
- * oldest returned one; page backward with `until` (inclusive — boundary
+ * Collect one relay's share of the user's backlog into `byId`. NIP-01 `limit`
+ * keeps the NEWEST matches, so a full page may have dropped events OLDER than
+ * the oldest returned one; page backward with `until` (inclusive — boundary
  * events dedupe by id) until a non-full page closes the window or the page
- * budget runs out. `windowClosed === false` means relays may still hold
- * unseen events inside [since, now] and the watermark must not advance.
+ * budget runs out. Returns whether the window closed; `false` means this
+ * relay may still hold unseen events inside [since, now].
  *
- * Truncation detection uses the RAW batch size: fetchEvents dedupes across
- * relays, so a batch smaller than the limit proves no single relay hit its
+ * Truncation detection uses the RAW page size (before the pubkey/kind
+ * filter): a page smaller than the limit means the relay did not hit its
  * `limit` cutoff.
  */
-async function collectBacklog(
-  relays: string[],
+async function pageRelay(
+  relay: string,
   user: User,
   since: number,
-): Promise<{ events: NostrEvent[]; windowClosed: boolean }> {
-  const byId = new Map<string, NostrEvent>();
-  let windowClosed = false;
+  byId: Map<string, NostrEvent>,
+): Promise<boolean> {
   let until: number | null = null;
 
   for (let page = 0; page < REFRESH_MAX_PAGES; page++) {
@@ -130,25 +129,51 @@ async function collectBacklog(
     if (since > 0) filter.since = since;
     if (until !== null) filter.until = until;
 
-    const batch = await fetchEvents(relays, filter, REFRESH_TIMEOUT_MS);
+    const batch = await fetchEvents([relay], filter, REFRESH_TIMEOUT_MS);
     const mine = batch.filter(
       (ev) =>
         ev.pubkey === user.pubkey &&
         (ev.kind === 0 || ev.kind === 5 || ev.kind === 30023),
     );
-    for (const ev of mine) byId.set(ev.id, ev);
+    // First copy wins, as in fetchEvents: the id does not cover the signature,
+    // so a later relay must not replace a copy that is already here.
+    for (const ev of mine) if (!byId.has(ev.id)) byId.set(ev.id, ev);
 
-    if (batch.length < REFRESH_FETCH_LIMIT) {
-      windowClosed = true;
-      break;
-    }
-    if (mine.length === 0) break; // full page of junk — treat as truncated
+    if (batch.length < REFRESH_FETCH_LIMIT) return true;
+    if (mine.length === 0) return false; // full page of junk — treat as truncated
     const oldest = Math.min(...mine.map((ev) => ev.created_at));
-    if (until !== null && oldest >= until) break; // no backward progress
+    if (until !== null && oldest >= until) return false; // no backward progress
     until = oldest;
   }
 
-  return { events: [...byId.values()], windowClosed };
+  return false; // page budget exhausted
+}
+
+/**
+ * Collect the user's backlog since the watermark from all relays in parallel,
+ * merged by event id. Each relay is paged with its OWN `until`: a cursor
+ * shared across relays would let one relay's old event jump past posts that
+ * a fuller relay truncated. `windowClosed` is true only when EVERY relay's
+ * window closed; otherwise the watermark must not advance.
+ */
+async function collectBacklog(
+  relays: string[],
+  user: User,
+  since: number,
+): Promise<{ events: NostrEvent[]; windowClosed: boolean }> {
+  const byId = new Map<string, NostrEvent>();
+  const closed = await Promise.all(
+    relays.map(async (relay) => {
+      try {
+        return await pageRelay(relay, user, since, byId);
+      } catch (err) {
+        // One failing relay must not sink the others; its window stays open.
+        console.error(`refresh: relay ${relay} failed:`, err);
+        return false;
+      }
+    }),
+  );
+  return { events: [...byId.values()], windowClosed: closed.every(Boolean) };
 }
 
 /**
