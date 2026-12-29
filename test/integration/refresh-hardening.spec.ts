@@ -143,4 +143,17 @@ describe("cron refresh — watermark hardening", () => {
     );
     expect(await aliceSince()).toBe(1700002065);
   });
+
+  it("keeps the first copy of an event when a later relay returns the same id", async () => {
+    // The id does not cover `sig`: a later copy with a garbage signature must
+    // not replace the good one.
+    serveEventsByUrl({
+      "wss://relay.damus.io": [aliceHello, floodAlice[0]!],
+      "wss://nos.lol": [{ ...aliceHello, sig: "ab".repeat(64) }],
+    });
+
+    await runScheduled();
+    expect(await eventCount(ALICE_PK)).toBe(2);
+    expect(await aliceSince()).toBe(floodAlice[0]!.created_at);
+  });
 });

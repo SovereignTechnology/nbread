@@ -135,7 +135,9 @@ async function pageRelay(
         ev.pubkey === user.pubkey &&
         (ev.kind === 0 || ev.kind === 5 || ev.kind === 30023),
     );
-    for (const ev of mine) byId.set(ev.id, ev);
+    // First copy wins, as in fetchEvents: the id does not cover the signature,
+    // so a later relay must not replace a copy that is already here.
+    for (const ev of mine) if (!byId.has(ev.id)) byId.set(ev.id, ev);
 
     if (batch.length < REFRESH_FETCH_LIMIT) return true;
     if (mine.length === 0) return false; // full page of junk — treat as truncated
