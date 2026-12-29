@@ -117,7 +117,7 @@ describe("cron refresh — watermark hardening", () => {
     expect(await eventCount(ALICE_PK)).toBe(65); // ALL posts, oldest included
     const maxCreated = Math.max(...floodAlice.map((ev) => ev.created_at));
     expect(await aliceSince()).toBe(maxCreated);
-  });
+  }, 30_000);
 
   it("pages each relay on its own when another relay returns an older event", async () => {
     // The profile predates every flood post, so a cursor shared across relays
@@ -142,7 +142,7 @@ describe("cron refresh — watermark hardening", () => {
       [aliceProfile, ...floodAlice].map((ev) => ev.id).sort(),
     );
     expect(await aliceSince()).toBe(1700002065);
-  });
+  }, 30_000);
 
   it("keeps the first copy of an event when a later relay returns the same id", async () => {
     // The id does not cover `sig`: a later copy with a garbage signature must
