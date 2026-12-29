@@ -7,17 +7,20 @@
 //     advances the watermark;
 //   - a backlog larger than the 60-event relay page is recovered via
 //     `until`-paging — NIP-01 `limit` keeps the newest events, so without
-//     paging the oldest posts would be silently lost forever.
+//     paging the oldest posts would be silently lost forever;
+//   - each relay is paged on its own — an old event on one relay must not
+//     make paging jump past posts another relay truncated.
 import { SELF, env } from "cloudflare:test";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import fixtures from "../fixtures/events.json";
-import { serveEvents, resetMockRelay } from "../mock-relay";
+import { serveEvents, serveEventsByUrl, resetMockRelay } from "../mock-relay";
 import { seedAlice, resetMirrorState, ALICE_PK } from "../helpers";
 import { readSince } from "../../src/cron/refresh";
 import { getEventId, type NostrEvent } from "../../src/nostr/event";
 
 const aliceHello = fixtures.posts.aliceHello as NostrEvent;
 const aliceFuture = fixtures.extras.aliceFuture as NostrEvent;
+const aliceProfile = fixtures.profiles.alice as NostrEvent;
 const floodAlice = fixtures.extras.floodAlice as NostrEvent[];
 
 const runScheduled = async () => {
@@ -114,5 +117,30 @@ describe("cron refresh — watermark hardening", () => {
     expect(await eventCount(ALICE_PK)).toBe(65); // ALL posts, oldest included
     const maxCreated = Math.max(...floodAlice.map((ev) => ev.created_at));
     expect(await aliceSince()).toBe(maxCreated);
+  });
+
+  it("pages each relay on its own when another relay returns an older event", async () => {
+    // The profile predates every flood post, so a cursor shared across relays
+    // would jump past the 5 oldest posts that the full relay truncated.
+    expect(aliceProfile.created_at).toBeLessThan(
+      Math.min(...floodAlice.map((ev) => ev.created_at)),
+    );
+    serveEventsByUrl({
+      "wss://relay.damus.io": floodAlice,
+      "wss://purplepag.es": [aliceProfile],
+    });
+
+    // 66 events at 5 verifications per run = 14 runs to full recovery.
+    for (let run = 0; run < 14; run++) await runScheduled();
+
+    const { results } = await env.DB.prepare(
+      "SELECT id FROM events WHERE pubkey = ?",
+    )
+      .bind(ALICE_PK)
+      .all<{ id: string }>();
+    expect(results.map((row) => row.id).sort()).toEqual(
+      [aliceProfile, ...floodAlice].map((ev) => ev.id).sort(),
+    );
+    expect(await aliceSince()).toBe(1700002065);
   });
 });
