@@ -4,7 +4,7 @@
 import { env } from "cloudflare:test";
 import { beforeEach, describe, expect, it } from "vitest";
 import fixtures from "../fixtures/events.json";
-import { resetMirrorState } from "../helpers";
+import { MALLORY_SK, resetMirrorState, signDeleteEvent } from "../helpers";
 import { mirrorEvent } from "../../src/services/mirror";
 import { getProfile } from "../../src/services/profiles";
 import type { NostrEvent } from "../../src/nostr/event";
@@ -268,5 +268,49 @@ describe("mirrorEvent — kind 5 deletes", () => {
     expect(rows[0]!.deleted).toBe(1); // tombstone horizon holds
     // ...and it never entered the search index:
     expect(await ftsRowids("edited")).toEqual([]);
+  });
+
+  it("hides a post that arrives after a delete naming it only by event id", async () => {
+    // Older than the post: an e-tag delete applies whatever the timestamps.
+    const del = signDeleteEvent({
+      eventId: aliceHello.id,
+      created_at: aliceHello.created_at - 1,
+    });
+    expect(await mirrorEvent(env, del)).toBe("stored");
+    expect(await mirrorEvent(env, aliceHello)).toBe("stored");
+
+    expect((await rowById(aliceHello.id))!.deleted).toBe(1);
+    expect(await ftsRowids("hello")).toEqual([]);
+  });
+
+  it("ignores an earlier e-tag delete signed by another pubkey", async () => {
+    const del = signDeleteEvent({
+      sk: MALLORY_SK,
+      eventId: aliceHello.id,
+      created_at: aliceHello.created_at + 600,
+    });
+    expect(await mirrorEvent(env, del)).toBe("stored");
+    expect(await mirrorEvent(env, aliceHello)).toBe("stored");
+
+    const row = await rowById(aliceHello.id);
+    expect(row!.deleted).toBe(0);
+    expect(await ftsRowids("hello")).toContain(row!.row_id);
+  });
+
+  it("an e-tag delete hides only the named id, not another version", async () => {
+    const del = signDeleteEvent({
+      eventId: aliceHello.id,
+      created_at: aliceHello.created_at + 600,
+    });
+    expect(await mirrorEvent(env, del)).toBe("stored");
+    expect(await mirrorEvent(env, aliceHello)).toBe("stored");
+    expect((await rowById(aliceHello.id))!.deleted).toBe(1);
+
+    expect(await mirrorEvent(env, aliceHelloEdit)).toBe("stored");
+    const rows = await slotRows(aliceHello.pubkey, 30023, "hello-world");
+    expect(rows.length).toBe(1);
+    expect(rows[0]!.id).toBe(aliceHelloEdit.id);
+    expect(rows[0]!.deleted).toBe(0);
+    expect(await ftsRowids("edited")).toContain(rows[0]!.row_id);
   });
 });
